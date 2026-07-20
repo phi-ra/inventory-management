@@ -1,10 +1,17 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import datetime, timedelta
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
+
+# Standard supplier lead time (days) applied to all submitted restock orders
+RESTOCK_LEAD_TIME_DAYS = 7
+
+# Cost lookup by SKU, used as a fallback when a demand forecast lacks a unit_cost
+inventory_cost_by_sku = {item["sku"]: item["unit_cost"] for item in inventory_items}
 
 # Quarter mapping for date filtering
 QUARTER_MAP = {
@@ -80,6 +87,9 @@ class Order(BaseModel):
     actual_delivery: Optional[str] = None
     warehouse: Optional[str] = None
     category: Optional[str] = None
+    # Populated for submitted restock orders so the UI can show delivery lead time
+    lead_time_days: Optional[int] = None
+    is_restock: Optional[bool] = False
 
 class DemandForecast(BaseModel):
     id: str
@@ -89,6 +99,7 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: Optional[float] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +130,16 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockOrderItem(BaseModel):
+    item_sku: str
+    item_name: str
+    quantity: int
+    unit_cost: float
+
+class CreateRestockOrderRequest(BaseModel):
+    items: List[RestockOrderItem]
+    budget: Optional[float] = None
 
 # API endpoints
 @app.get("/")
@@ -165,6 +186,99 @@ def get_order(order_id: str):
 def get_demand_forecasts():
     """Get demand forecasts"""
     return demand_forecasts
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 0):
+    """Recommend items to restock within a budget, prioritizing the biggest demand gap.
+
+    The "demand gap" is how much forecasted demand exceeds current demand. Items with
+    the largest gap are most at risk of a shortage, so they are filled first. We then
+    greedily add items whose full restock cost fits in the remaining budget.
+    """
+    candidates = []
+    for forecast in demand_forecasts:
+        gap = forecast["forecasted_demand"] - forecast["current_demand"]
+        # Only items trending up need restocking; skip flat/declining demand
+        if gap <= 0:
+            continue
+
+        unit_cost = forecast.get("unit_cost")
+        if unit_cost is None:
+            # Fall back to inventory cost by SKU, then a default, if the forecast has no price
+            unit_cost = inventory_cost_by_sku.get(forecast["item_sku"], 50.0)
+
+        candidates.append({
+            "item_sku": forecast["item_sku"],
+            "item_name": forecast["item_name"],
+            "current_demand": forecast["current_demand"],
+            "forecasted_demand": forecast["forecasted_demand"],
+            "demand_gap": gap,
+            "trend": forecast["trend"],
+            "unit_cost": unit_cost,
+            "recommended_quantity": gap,
+            "line_cost": round(gap * unit_cost, 2)
+        })
+
+    # Biggest demand gap first
+    candidates.sort(key=lambda c: c["demand_gap"], reverse=True)
+
+    # Greedily select items whose full line cost still fits the budget. We keep scanning
+    # after a skip so a cheaper high-gap item later can still be included.
+    selected = []
+    total_cost = 0.0
+    for candidate in candidates:
+        if total_cost + candidate["line_cost"] <= budget:
+            selected.append(candidate)
+            total_cost += candidate["line_cost"]
+
+    return {
+        "budget": budget,
+        "total_cost": round(total_cost, 2),
+        "remaining_budget": round(budget - total_cost, 2),
+        "item_count": len(selected),
+        "recommendations": selected
+    }
+
+@app.post("/api/restocking/orders", response_model=Order)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Submit a restock order. Stored in memory and surfaced in the Orders tab as 'Submitted'."""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="No items provided for restock order")
+
+    now = datetime.now()
+    expected_delivery = now + timedelta(days=RESTOCK_LEAD_TIME_DAYS)
+
+    # Next numeric id, continuing the existing order id sequence
+    numeric_ids = [int(o["id"]) for o in orders if str(o["id"]).isdigit()]
+    new_id = str(max(numeric_ids) + 1) if numeric_ids else "1"
+
+    # Sequential restock order number (RSK-YYYY-000N)
+    restock_count = sum(1 for o in orders if o.get("is_restock")) + 1
+    order_number = f"RSK-{now.year}-{restock_count:04d}"
+
+    items = [
+        {"sku": i.item_sku, "name": i.item_name, "quantity": i.quantity, "unit_price": i.unit_cost}
+        for i in request.items
+    ]
+    total_value = round(sum(i.quantity * i.unit_cost for i in request.items), 2)
+
+    new_order = {
+        "id": new_id,
+        "order_number": order_number,
+        "customer": "Internal Restock",
+        "items": items,
+        "status": "Submitted",
+        "warehouse": None,
+        "category": None,
+        "order_date": now.isoformat(timespec="seconds"),
+        "expected_delivery": expected_delivery.isoformat(timespec="seconds"),
+        "total_value": total_value,
+        "actual_delivery": None,
+        "lead_time_days": RESTOCK_LEAD_TIME_DAYS,
+        "is_restock": True
+    }
+    orders.append(new_order)
+    return new_order
 
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():
